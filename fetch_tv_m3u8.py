@@ -121,6 +121,14 @@ SOURCES = [
         "https://cdn.jsdelivr.net/gh/cupid940322/iptv-playlist@main/china.m3u8",
         "https://gh-proxy.com/https://raw.githubusercontent.com/cupid940322/iptv-playlist/main/china.m3u8",
     ]),
+    # yyyr-otz/iptv-api：每日两次自动采集/测速的聚合结果，自带「📺央视频道」
+    # 「📡卫视频道」「各省频道」等 #genre# 分组，可直接作为地区线索。
+    # raw.githubusercontent 在国内常被掐断，优先用 jsdelivr 镜像，raw 与代理兜底。
+    ("yyyr自动更新源", [
+        "https://cdn.jsdelivr.net/gh/yyyr-otz/iptv-api@master/output/result.txt",
+        "https://raw.githubusercontent.com/yyyr-otz/iptv-api/master/output/result.txt",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/yyyr-otz/iptv-api/master/output/result.txt",
+    ]),
 ]
 
 # 好趣网是频道目录页，不是现成列表。脚本会抓取目录页，再从每个频道页提取公开的
