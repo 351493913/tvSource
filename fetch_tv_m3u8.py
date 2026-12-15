@@ -56,11 +56,19 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 # 这些列表由维护者持续更新，若某个长期失效可自行增删。
 SOURCES = [
     # wnhhh/iptv-list：自带 #genre# 地区分组（央视/卫视/各省/港澳台/境外各国），
-    # 一行多线路用 # 连接，地址尾部可能带 $线路标记，解析器已兼容
-    ("wnhhh直播源", [
+    # 一行多线路用 # 连接，地址尾部可能带 $线路标记，解析器已兼容。
+    # txt 与 m3u 是同一份数据的两套格式，两者都接：m3u 里同一频道会有多条
+    # URL 行（208 个频道 2~3 条线路），txt 里同一频道也常有多行同名，
+    # 合并去重后能拿到两份格式各自的线路。
+    ("wnhhh直播源txt", [
         "https://raw.githubusercontent.com/wnhhh/iptv-list/main/iptv.txt",
         "https://cdn.jsdelivr.net/gh/wnhhh/iptv-list@main/iptv.txt",
         "https://gh-proxy.com/https://raw.githubusercontent.com/wnhhh/iptv-list/main/iptv.txt",
+    ]),
+    ("wnhhh直播源m3u", [
+        "https://raw.githubusercontent.com/wnhhh/iptv-list/main/iptv.m3u",
+        "https://cdn.jsdelivr.net/gh/wnhhh/iptv-list@main/iptv.m3u",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/wnhhh/iptv-list/main/iptv.m3u",
     ]),
     ("iptv-org中国频道", [
         "https://cdn.jsdelivr.net/gh/iptv-org/iptv@master/streams/cn.m3u",
@@ -1068,7 +1076,12 @@ def split_urls(raw):
 
 
 def parse_m3u(text):
-    """解析 M3U/M3U8 文本，返回 [(频道名, 分组名或None, url)]"""
+    """解析 M3U/M3U8 文本，返回 [(频道名, 分组名或None, url)]。
+
+    一个 #EXTINF 下面可能跟多条 URL 行（同一频道的多条线路），
+    wnhhh/iptv.m3u 里就有 208 个频道是 2~3 条线路。这种写法必须全部收下，
+    不能拿到第一条就结束，否则丢线路。
+    """
     items = []
     pending, hint = "", None
     for line in text.splitlines():
@@ -1082,11 +1095,12 @@ def parse_m3u(text):
                 hint = m.group(1).strip()
             pending = line.rsplit(",", 1)[1].strip() if "," in line else ""
         elif line.startswith("#"):
+            # #EXTGRP / #EXTVLCOPT 之类的属性行，跳过但不终止当前频道
             continue
         elif pending:
+            # 收下这条 URL，但保留 pending，后续紧跟的 URL 仍属于同一频道
             for u in split_urls(line):
                 items.append((pending, hint, u))
-            pending = ""
     return items
 
 
