@@ -137,6 +137,15 @@ SOURCES = [
         "https://raw.githubusercontent.com/yyyr-otz/iptv-api/master/output/result.txt",
         "https://gh-proxy.com/https://raw.githubusercontent.com/yyyr-otz/iptv-api/master/output/result.txt",
     ]),
+    # chendyxz/iptv-api：与 yyyr-otz 同类的自动采集/测速平台，分组同为
+    # 「📺央视频道」「☘️XX频道」「🌊港·澳·台」等 #genre# 写法。
+    # 只接 output/result.txt：ipv4/result.txt 是它的子集；ipv6/result.txt
+    # 与它差异 247 条，其中 115 条是 IPv6 字面量地址（多数播放环境不可播）。
+    ("chendyxz自动更新源", [
+        "https://cdn.jsdelivr.net/gh/chendyxz/iptv-api@master/output/result.txt",
+        "https://raw.githubusercontent.com/chendyxz/iptv-api/master/output/result.txt",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/chendyxz/iptv-api/master/output/result.txt",
+    ]),
 ]
 
 # 好趣网是频道目录页，不是现成列表。脚本会抓取目录页，再从每个频道页提取公开的
