@@ -19,7 +19,11 @@
   3. 默认逐条检测并分三级（--no-check 可关闭）：
        确认可播（列表正常且分片可取）> 降级备用（列表正常但当下未取到分片，
        这类源的分片时有时无）> 直接删除（错误码 / 网页错误页 / 无信号占位流 /
-       空播放列表）。同一频道内按"确认可播优先、再按实测速度从高到低"排列
+       空播放列表）。同一频道内按"确认可播优先、再按实测速度从高到低"排列。
+       检测阶段同时剔除广告/公告占位流：部分源在频道失效后会返回一段 10 秒的
+       公告/推广短片（notice.ts、ad_vA.ts、playad0.ts 或带 #EXT-X-ENDLIST 的
+       定长小列表），它们能正常返回分片，不识别的话会被当成可播频道留下来，
+       播放器里就表现为"打开频道播放奇怪广告"
   4. 保存为电视软件通用解析格式：
        tv_channels.m3u   M3U 标准格式（VLC / PotPlayer / TVBox 直接导入）
        tv_channels.txt   DIYP / TVBox 通用格式（频道名,链接 + #genre# 分组，
@@ -47,7 +51,7 @@ import zlib
 from html import unescape
 from collections import OrderedDict
 from pathlib import Path
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlparse
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
@@ -1335,11 +1339,24 @@ PLACEHOLDER_MARKERS = ("NOSIGNAL", "NO-SIGNAL", "NO_SIGNAL", "无信号", "NOVID
                        "NO_VIDEO", "BLACKSCREEN", "BLACK_SCREEN", "PLACEHOLDER",
                        "TESTCARD", "COLORBAR", "COLOR_BAR")
 
+# 广告/公告占位流的识别特征。部分源在频道失效后会返回一段很短的公告或推广
+# 短片（iptv-search 的 /api/asset/notice.ts、ad_vA.ts，catvod 的 10 秒 5 分片，
+# 以及 playad*.ts 这类推广视频），它们能正常返回分片，只按"分片可取"判断会误
+# 当可播频道留下来，播放时就成了"打开频道播放奇怪广告"。
+AD_SEGMENT_RE = re.compile(
+    r"(?:^|[/_.\-])(?:notice|ad_v[a-z]+|advert(?:isement)?|playad\d*|preroll|midroll)(?:[_.\-]|$)",
+    re.I)
+AD_NAME_RE = re.compile(
+    r"^(?:支持作者|打赏|赞助|捐赠|广告|推广|公告|通知|测试频道|频道测试|"
+    r"www\.[a-z0-9-]+\.[a-z.]+|(?:www\.)?[a-z0-9-]+\.(?:com|cn|net|org|top|xyz|cc|tv))$",
+    re.I)
+
 # 检测结果分级：这类源的分片时有时无（间歇性），一次性检测只是快照，
 # 所以把"列表正常但当下没取到分片"的降级保留为备用，而不是直接删掉。
 STATE_OK = "ok"      # 列表正常且分片可取，确认可播
 STATE_WEAK = "weak"  # 列表正常但分片未取到，降级为备用
 STATE_DEAD = "dead"  # 列表本身有问题（错误码/网页/占位流/空列表），删除
+STATE_AD = "ad"      # 广告/公告占位流（短时长 ENDLIST 小列表或广告分片），删除
 
 
 def is_placeholder(*texts):
@@ -1349,6 +1366,45 @@ def is_placeholder(*texts):
         if any(mk in up for mk in PLACEHOLDER_MARKERS):
             return True
     return False
+
+
+def is_ad_url(url):
+    """地址本身带广告/公告特征：ads. 主机，notice.ts / ad_vA.ts 之类的分片名。
+
+    注意不能只看 "ads" 子串：xumo 的 ?ads.xumo_channelId= 是合法频道的
+    广告参数，所有 xumo 境外频道都带，按子串过滤会把它们全部误删，
+    所以这里只匹配路径里的 /api/asset/notice.ts、ad_vA.ts、playad*.ts 这类
+    真正的广告分片名。
+    """
+    try:
+        path = urlparse(url).path or ""
+    except Exception:
+        return False
+    return bool(AD_SEGMENT_RE.search(path))
+
+
+def is_ad_playlist(text):
+    """播放列表是广告/公告占位流。
+
+    判据：带 #EXT-X-ENDLIST 的定长小列表，总时长极短（<=20 秒）或分片很少且
+    总时长 <=30 秒；或者分片名本身带 notice/ad_vA/playad 等广告特征。
+    真实点播/轮播（春晚、纪录片）时长几十分钟且分片多，不会命中；
+    iptv-search 的公告流是 10 秒 1 个分片、catvod 是 10 秒 5 个分片、
+    playad*.ts 是一串推广片，都会被识别。南京台这类 15 个分片 54 秒的
+    直播窗口列表不在剔除范围内。
+    """
+    up = text.upper()
+    if "#EXT-X-ENDLIST" not in up:
+        return False  # 直播流没有 ENDLIST，不算广告
+    durs = [float(x) for x in re.findall(r"#EXTINF:([\d.]+)", up)]
+    segs = [ln for ln in text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")]
+    total = sum(durs) if durs else 0.0
+    if any(AD_SEGMENT_RE.search(s.rsplit("/", 1)[-1].split("?", 1)[0]) for s in segs):
+        return True
+    if total and total <= 20.0:
+        return True
+    return len(segs) <= 5 and total <= 30.0
 
 
 def looks_like_media(data):
@@ -1405,9 +1461,10 @@ def probe_url(url, timeout, sample_bytes=65536, sample_seconds=3.0):
       - 非 2xx、连接失败、网页错误页、无信号占位流、空播放列表  -> STATE_DEAD
       - 列表正常但当下没取到分片（间歇性源常见）               -> STATE_WEAK
       - 列表正常且分片可取                                     -> STATE_OK
+      - 广告/公告占位流（短 ENDLIST 小列表、广告分片）        -> STATE_AD
     速度取自分片或直链的实际下载速率，用于同一频道内按流畅度排序。
     """
-    if is_placeholder(url):
+    if is_placeholder(url) or is_ad_url(url):
         return STATE_DEAD, 200, 0.0, 0
 
     req = urllib.request.Request(safe_url(url), headers={
@@ -1452,6 +1509,8 @@ def probe_url(url, timeout, sample_bytes=65536, sample_seconds=3.0):
 
     if is_placeholder(text):
         return STATE_DEAD, code, 0.0, latency
+    if is_ad_playlist(text):
+        return STATE_AD, code, 0.0, latency  # 公告/广告占位流
 
     candidates = pick_media_urls(text, final_url, timeout)
     if not candidates:
@@ -1461,6 +1520,8 @@ def probe_url(url, timeout, sample_bytes=65536, sample_seconds=3.0):
     for cand in candidates:
         if is_placeholder(cand):
             return STATE_DEAD, code, 0.0, latency  # 无信号占位流
+        if is_ad_url(cand):
+            return STATE_AD, code, 0.0, latency  # 分片本身就是广告/公告片
         seg_code, seg_bytes, seg_secs, seg_html = fetch_sample(
             cand, timeout, sample_bytes, sample_seconds)
         if seg_html:
@@ -1529,7 +1590,12 @@ def main():
 
     print("\n[2/3] 合并频道（同名归并、去重）...")
     channels = OrderedDict()
-    hints = {}  # 频道名 -> 首次出现的源站分组名，分类时作地区提示兜底
+    # 频道名 -> 可用的源站分组名（分类时作地区提示兜底）。
+    # 不能只记首次出现的那一个：同一频道常同时出现在多个源里，先碰到的
+    # 可能是 "其他"/"地方频道" 这种无提示分组，直接定死就把后面 yyyr、
+    # Guovin 的 "☘️河北频道"、"浙江省·丽水" 之类强提示丢掉了，频道会掉进
+    # "其他频道"。所以只保留能解析出明确省份/分组的那一个。
+    hints = {}
     for name, hint, url in all_items:
         url = url.strip()
         n = normalize_name(name)
@@ -1540,7 +1606,10 @@ def main():
         # "更新时间"这类状态行，值是一个 json 而不是视频流
         if JUNK_NAME_RE.match(name) or JUNK_URL_RE.search(url):
             continue
-        if hint and n not in hints:
+        # "支持作者"、www.izbds.com 这类站点推广条目：名字就是广告，不是频道
+        if AD_NAME_RE.match(n):
+            continue
+        if hint and n not in hints and _match_group(hint)[0]:
             hints[n] = hint
         channels.setdefault(n, OrderedDict())[url] = True
     unique_urls = [u for urls in channels.values() for u in urls]
@@ -1555,9 +1624,10 @@ def main():
     keep = None  # None = 全部保留
     speeds = {}  # url -> 实测下载速度 KB/s，用于同一频道内按流畅度排序
     verified = set()  # 确认可播（列表正常且分片可取）的地址
+    ad_urls = {u for u in unique_urls if is_ad_url(u)}  # 广告/公告占位流，一律剔除
     if not args.no_check:
         print("\n[3/3] 检测可用性并测速（超时 %ds，并发 %d）..." % (args.timeout, args.workers))
-        alive, weak, dead = set(), set(), set()
+        alive, weak, dead, ad = set(), set(), set(), set()
         done = 0
         t0 = time.time()
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
@@ -1574,27 +1644,30 @@ def main():
                     speeds[u] = speed
                 elif state == STATE_WEAK:
                     weak.add(u)
+                elif state == STATE_AD:
+                    ad.add(u)
                 else:
                     dead.add(u)
                 done += 1
                 if done % 200 == 0 or done == len(unique_urls):
                     rate = done / max(time.time() - t0, 0.1)
-                    print("  已检测 %d/%d（%.0f 条/秒），确认可播 %d，降级备用 %d"
-                          % (done, len(unique_urls), rate, len(alive), len(weak)))
+                    print("  已检测 %d/%d（%.0f 条/秒），确认可播 %d，降级备用 %d，广告流 %d"
+                          % (done, len(unique_urls), rate, len(alive), len(weak), len(ad)))
+        ad_urls |= ad
         if args.keep_dead:
             keep = None
         elif args.strict:
             keep = alive
         else:
             keep = alive | weak
-        print("  确认可播 %d，降级备用 %d，已删除 %d / 共 %d"
-              % (len(alive), len(weak), len(dead), len(unique_urls)))
+        print("  确认可播 %d，降级备用 %d，广告流 %d，已删除 %d / 共 %d"
+              % (len(alive), len(weak), len(ad), len(dead), len(unique_urls)))
     else:
         print("\n[3/3] 跳过检测（--no-check）")
 
     result = OrderedDict()
     for name, urls in channels.items():
-        keep_urls = [u for u in urls if keep is None or u in keep]
+        keep_urls = [u for u in urls if (keep is None or u in keep) and u not in ad_urls]
         # 先排确认可播的，再排降级备用的；同档内按实测速度从高到低
         keep_urls.sort(key=lambda u: (u in verified, speeds.get(u, 0.0)), reverse=True)
         if keep_urls:
