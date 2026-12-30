@@ -150,6 +150,25 @@ SOURCES = [
         "https://raw.githubusercontent.com/chendyxz/iptv-api/master/output/result.txt",
         "https://gh-proxy.com/https://raw.githubusercontent.com/chendyxz/iptv-api/master/output/result.txt",
     ]),
+    # dmuxue/iptv-cn：每日两次自动探测/去重/分类的中文源，playlists/ 下 12 个文件。
+    # 只接两个互不重叠的列表：
+    #   iptv.m3u      —— 合集（港澳台 + 大陆），1309 频道 / 2988 条线路；iptv.txt 与它
+    #                    逐条相同（实测差集为 0），hmt / mainland / overseas_zh / fast
+    #                    也都是它的子集（差集为 0），故其余文件不重复接入。
+    #   checked.m3u   —— 另一套独立探测的精选列表，只有 621 条，但其中 393 条地址、
+    #                    199 个频道是 iptv.m3u 里没有的（多为山东/浙江地市台、CETV、
+    #                    CCTV 付费频道），实测可播性很好，单独接入补全地方台。
+    # udpxy.m3u 是内网 10.0.0.1:8888 专线（http 头能过格式检查但公网不可播），不接。
+    ("dmuxue中文合集", [
+        "https://cdn.jsdelivr.net/gh/dmuxue/iptv-cn@main/playlists/iptv.m3u",
+        "https://raw.githubusercontent.com/dmuxue/iptv-cn/main/playlists/iptv.m3u",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/dmuxue/iptv-cn/main/playlists/iptv.m3u",
+    ]),
+    ("dmuxue精选列表", [
+        "https://cdn.jsdelivr.net/gh/dmuxue/iptv-cn@main/playlists/checked.m3u",
+        "https://raw.githubusercontent.com/dmuxue/iptv-cn/main/playlists/checked.m3u",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/dmuxue/iptv-cn/main/playlists/checked.m3u",
+    ]),
 ]
 
 # 好趣网是频道目录页，不是现成列表。脚本会抓取目录页，再从每个频道页提取公开的
@@ -246,8 +265,9 @@ FOREIGN_GROUPS = {
 }
 
 # 港澳台识别关键词：先判地区，再判是否卫视（凤凰卫视属于香港）
-HK_KEYS = ("香港", "翡翠", "明珠", "无线", "TVB", "HOY", "ViuTV", "港台",
-           "凤凰", "鳳凰", "开电视", "有线", "Now", "RTHK", "hoy")
+# "明珠台"而不是"明珠"：杭州也有杭州明珠（浙江台），整词才指向 TVB 明珠台。
+HK_KEYS = ("香港", "翡翠", "明珠台", "无线", "TVB", "HOY", "ViuTV", "港台",
+           "凤凰", "鳳凰", "开电视", "有线", "Now", "RTHK")
 MO_KEYS = ("澳门", "澳門", "澳视", "澳廣視", "澳广视", "TDM", "澳门莲花")
 TW_KEYS = ("台湾", "臺灣", "台北", "新北", "桃园", "台中", "臺中", "台南", "臺南",
            "高雄", "基隆", "新竹", "嘉义", "嘉義", "屏东", "屏東", "花莲", "花蓮",
@@ -649,6 +669,16 @@ FUNCTION_KEYS = (
 # 这些英文缩写只按"整词"匹配，不做子串匹配
 ASCII_TOKEN_KEYS = {"CHC", "DOX", "HBO"}
 
+# 港澳关键词里的英文短词只做"词首"匹配（大写后以该词开头，且后面不再接
+# 字母数字），避免 Now/TVB 误伤英文台名（AXSTVNOW、NBCNEWSNOW、TVBS、
+# NOVA TV BRASOV 等）。中文台名不受影响（NOW财经、TVB明珠、TVBJ1 仍命中）。
+KEY_PREFIX_PATTERNS = {
+    "NOW": r"(?<![A-Z0-9])NOW",
+    "TVB": r"(?<![A-Z0-9])TVB(?!S)",
+    "HOY": r"(?<![A-Z])HOY",
+    "RTHK": r"(?<![A-Z])RTHK",
+}
+
 # 功能类分组名集合：源站明确标注了这类分组时，优先采用源站的划分
 FUNCTION_GROUP_NAMES = {"体育频道", "少儿频道", "影视剧场", "数字付费"}
 
@@ -903,10 +933,19 @@ def _looks_like_station(name):
 
 
 def _hit_keywords(up, keys):
-    """关键词命中判断。英文缩写按整词匹配，避免 CHC 命中 HITCHCOCK。"""
+    """关键词命中判断。英文缩写按整词匹配，避免 CHC 命中 HITCHCOCK。
+
+    Now/TVB/HOY 这类短词只做"词首"匹配：香港 Now TV 的台名是
+    "NOW财经""NOW剧集"、TVB 是 "TVB明珠""TVBJ1"；而 "AXS TV NOW"
+    （归一化后 AXSTVNOW）、"NBC News Now"、"Fox LiveNow" 这些英文台名
+    里也含 Now，按子串切会把它们全丢进香港分组。
+    """
     for k in keys:
         ku = k.upper()
-        if ku in ASCII_TOKEN_KEYS:
+        if ku in KEY_PREFIX_PATTERNS:
+            if re.search(KEY_PREFIX_PATTERNS[ku], up):
+                return True
+        elif ku in ASCII_TOKEN_KEYS:
             if re.search(r"(?<![A-Z])%s(?![A-Z])" % re.escape(ku), up):
                 return True
         elif ku in up:
@@ -998,13 +1037,16 @@ def classify(name, hint=None):
     if up.startswith("CCTV") or up.startswith("CGTN") or up.startswith("CGNT"):
         return "央视频道"
 
-    # 2) 港澳台：先看台名，再看分组
+    # 2) 港澳台：先看台名，再看分组。
+    #    顺序是澳门 > 香港 > 台湾：TVB 的"翡翠台"有一个"翡翠台北美版"，
+    #    台名同时含"翡翠"（香港）和"台北"（台湾），它其实是翡翠台的北美版，
+    #    属于香港；香港放前面才不会被"台北"截走。
     if _hit_keywords(up, MO_KEYS):
         return "澳门"
-    if _hit_keywords(up, TW_KEYS):
-        return "台湾"
     if _hit_keywords(up, HK_KEYS):
         return "香港"
+    if _hit_keywords(up, TW_KEYS):
+        return "台湾"
     hint_group, strong = _match_group(hint)
     if hint_group in ("香港", "澳门", "台湾"):
         return hint_group
