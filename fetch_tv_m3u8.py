@@ -1425,28 +1425,30 @@ def is_ad_url(url):
     return bool(AD_SEGMENT_RE.search(path))
 
 
-def is_ad_playlist(text):
-    """播放列表是广告/公告占位流。
+AD_HOST_RE = re.compile(
+    r"(?:^|\.)iptv-search\.com$|(?:^|\.)live\.catvod\.com$|(?:^|\.)iptv\.catvod\.com$",
+    re.I)
 
-    判据：带 #EXT-X-ENDLIST 的定长小列表，总时长极短（<=20 秒）或分片很少且
-    总时长 <=30 秒；或者分片名本身带 notice/ad_vA/playad 等广告特征。
-    真实点播/轮播（春晚、纪录片）时长几十分钟且分片多，不会命中；
-    iptv-search 的公告流是 10 秒 1 个分片、catvod 是 10 秒 5 个分片、
-    playad*.ts 是一串推广片，都会被识别。南京台这类 15 个分片 54 秒的
-    直播窗口列表不在剔除范围内。
+
+def is_ad_playlist(text, base_url=""):
+    """保守识别广告/公告占位播放列表。
+
+    只有明确的广告分片名，或已知会返回短公告流的广告域名，才判为广告。
+    不能再仅凭 ENDLIST、分片数量或总时长删除：合法的短点播、临时窗口流，
+    以及部分直播服务器的短列表同样会带 ENDLIST，单靠时长会误删好源。
     """
     up = text.upper()
     if "#EXT-X-ENDLIST" not in up:
-        return False  # 直播流没有 ENDLIST，不算广告
-    durs = [float(x) for x in re.findall(r"#EXTINF:([\d.]+)", up)]
+        return False
     segs = [ln for ln in text.splitlines()
             if ln.strip() and not ln.strip().startswith("#")]
-    total = sum(durs) if durs else 0.0
     if any(AD_SEGMENT_RE.search(s.rsplit("/", 1)[-1].split("?", 1)[0]) for s in segs):
         return True
-    if total and total <= 20.0:
-        return True
-    return len(segs) <= 5 and total <= 30.0
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+    except Exception:
+        host = ""
+    return bool(host and AD_HOST_RE.search(host))
 
 
 def looks_like_media(data):
@@ -1551,7 +1553,7 @@ def probe_url(url, timeout, sample_bytes=65536, sample_seconds=3.0):
 
     if is_placeholder(text):
         return STATE_DEAD, code, 0.0, latency
-    if is_ad_playlist(text):
+    if is_ad_playlist(text, final_url):
         return STATE_AD, code, 0.0, latency  # 公告/广告占位流
 
     candidates = pick_media_urls(text, final_url, timeout)
